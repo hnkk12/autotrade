@@ -1,0 +1,50 @@
+<!doctype html>
+<html lang="vi">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Autotrade Bot</title>
+<link rel="stylesheet" href="/static/style.css">
+<script src="https://unpkg.com/lightweight-charts@5.2.1/dist/lightweight-charts.standalone.production.js"></script>
+</head>
+<body>
+<header>
+  <div class="title"><span id="sym">—</span> <span id="tf" class="muted"></span></div>
+  <div class="quote"><span id="bid">—</span> / <span id="ask">—</span> <span class="muted">spread</span> <span id="spread">—</span></div>
+  <div class="toggles">
+    <button id="tg-reversal_trap" class="toggle" data-name="reversal_trap">Reversal Trap</button>
+    <button id="tg-po3" class="toggle" data-name="po3">PO3</button>
+    <a id="telegram" class="toggle link hidden" target="_blank" rel="noopener">Telegram</a>
+  </div>
+  <div class="badges">
+    <span id="mode" class="badge">—</span>
+    <span id="ws" class="badge off">WS</span>
+    <span id="mt5" class="badge off">MT5</span>
+  </div>
+</header>
+<main>
+  <div id="chart"></div>
+  <aside>
+    <section>
+      <h2>Trạng thái</h2>
+      <dl id="status"></dl>
+      <div id="error" class="error hidden"></div>
+    </section>
+    <section>
+      <h2>Lệnh đang mở <span id="pos-count" class="muted"></span></h2>
+      <div class="table-wrap"><table id="positions"><thead><tr>
+        <th>Ticket</th><th>Hướng</th><th>Lot</th><th>Entry</th><th>SL</th><th>TP</th><th>P/L</th>
+      </tr></thead><tbody></tbody></table></div>
+    </section>
+    <section>
+      <h2>Lịch sử lệnh</h2>
+      <div class="table-wrap"><table id="history"><thead><tr>
+        <th>Thời gian</th><th>Hướng</th><th>Entry</th><th>Exit</th><th>KQ</th><th>P/L</th>
+      </tr></thead><tbody></tbody></table></div>
+    </section>
+  </aside>
+</main>
+<script src="/static/primitives.js"></script>
+<script src="/static/app.js"></script>
+</body>
+</html>

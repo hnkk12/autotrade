@@ -1,0 +1,81 @@
+symbol: XAUUSDm
+timeframe: M15
+warmup_bars: 5000
+poll_interval_ms: 100
+# Safety: orders are refused on a non-demo account until this is set to true
+allow_real_account: false
+
+indicator:
+  envelope_len: 55
+  multiplier: 4.0
+  trap_window: 10
+  signal_gap: 10
+  rsi_len: 20
+  stop_mult: 0.5
+  max_bars: 5000
+
+trade:
+  lot: 0.01
+  sl_distance: 15.0     # price units (2650.00 -> 2635.00), not points
+  tp_distance: 10.0
+  deviation: 20         # points
+  magic: 260601
+  comment: reversal_trap
+  max_signal_age_sec: 120  # only trade a signal if bar closed less than this ago
+
+# On/off defaults; the web UI toggles override these and are saved in data/toggles.json
+enabled:
+  reversal_trap: true
+  po3: false
+
+po3:
+  session: 2D                 # 2D = like TradingView Auto HTF on M15 (2 trading days); 1D = 1 day at session_tz_hours
+  day_start_utc: 22           # trading day starts 22:00 UTC (05:00 Vietnam)
+  anchor_day: "2026-10-06"    # a trading day that starts a 2D session (matched to TradingView)
+  session_tz_hours: 7         # only for session: 1D (00:00 Vietnam time)
+  accum_bars: 10
+  atr_period: 14
+  trail_mult: 3.0
+  max_spread: 0               # 0 = no spread filter
+  sltp_mode: atr              # atr: SL=sl_atr x ATR14, TP=tp_atr x ATR14 | line: SL on the PO3 line, no TP | fixed: trade.sl/tp_distance
+  sl_atr: 3.0
+  tp_atr: 2.0
+  trade:
+    lot: 0.01
+    sl_distance: 15.0         # used only when sltp_mode: fixed
+    tp_distance: 10.0
+    deviation: 20
+    magic: 260602
+    comment: po3
+    max_signal_age_sec: 120
+
+risk:                         # applies to reversal_trap only
+  max_open_positions: 3       # per magic, 0 = unlimited
+  block_same_direction: false
+  max_spread: 0.50            # price units
+  cooldown_bars: 0
+  trend_filter_bars: 20       # skip SELL if basis rose > trend_filter_atr x ATR(55) over N bars (BUY mirrored), 0 = off
+  trend_filter_atr: 1.0
+  sl_cooldown_bars: 20        # skip signal if any trade hit SL within the last N bars, 0 = off
+  max_daily_loss: 50.0        # account currency, realized + floating, broker server day
+
+telegram:                     # token/chat id live in .env (TELEGRAM_BOT_TOKEN, TELEGRAM_CHAT_ID)
+  enabled: true
+  notify_connection: true     # MT5 disconnected / reconnected
+
+web:
+  host: 127.0.0.1
+  port: 8000
+  chart_bars: 5000
+  history_limit: 50
+  tick_throttle_ms: 250
+
+storage:
+  db_path: data/trades.db
+  log_dir: logs
+  log_backup_days: 30
+
+reconnect:
+  base_delay_sec: 2
+  max_delay_sec: 60
+  tick_none_threshold: 20

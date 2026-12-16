@@ -5,6 +5,7 @@ import html
 import json
 import logging
 import queue
+import ssl
 import threading
 import time
 import urllib.error
@@ -13,7 +14,20 @@ from typing import Any
 
 log = logging.getLogger("telegram")
 
-SOURCE_NAME = {"reversal_trap": "Reversal Trap", "po3": "PO3", "test": "TEST"}
+
+def _ssl_context() -> ssl.SSLContext:
+    """Mozilla CA bundle (certifi): fresh Windows Server installs often lack the root Telegram's chain needs."""
+    try:
+        import certifi
+        return ssl.create_default_context(cafile=certifi.where())
+    except ImportError:
+        return ssl.create_default_context()
+
+
+SSL_CTX = _ssl_context()
+
+SOURCE_NAME = {"reversal_trap": "Reversal Trap", "trendlines": "Trendlines", "po3": "PO3", "atr_channel": "ATR Channel",
+               "test": "TEST"}
 RESULT = {"TP": ("✅", "TAKE PROFIT"), "SL": ("❌", "STOP LOSS"), "REVERSE": ("🔄", "ĐẢO LỆNH (đóng sớm)"),
           "STOP_OUT": ("🛑", "STOP OUT"), "CLOSED": ("⏹", "ĐÓNG LỆNH"), "unknown": ("❔", "ĐÓNG (không rõ lý do)")}
 
@@ -41,7 +55,7 @@ class Telegram:
         data = json.dumps(payload or {}).encode()
         req = urllib.request.Request(f"https://api.telegram.org/bot{self.token}/{method}", data=data,
                                      headers={"Content-Type": "application/json"})
-        with urllib.request.urlopen(req, timeout=timeout) as r:
+        with urllib.request.urlopen(req, timeout=timeout, context=SSL_CTX) as r:
             return json.loads(r.read().decode())
 
     def send(self, text: str) -> None:
@@ -89,9 +103,10 @@ class Telegram:
         icon = "🟢" if direction == "BUY" else "🔴"
         sign = 1 if direction == "BUY" else -1
         tp_txt = f"{tp:.{digits}f} ({(tp - entry) * sign:+.2f})" if tp else "không đặt"
+        sl_txt = f"{sl:.{digits}f} ({(sl - entry) * sign:+.2f})" if sl else "KHÔNG ĐẶT"
         self.send(f"{icon} <b>VÀO LỆNH {direction}</b> · {self._head(source)}\n"
                   f"{esc(symbol)} {lot} lot @ <code>{entry:.{digits}f}</code>\n"
-                  f"SL <code>{sl:.{digits}f}</code> ({(sl - entry) * sign:+.2f})\n"
+                  f"SL <code>{sl_txt}</code>\n"
                   f"TP <code>{tp_txt}</code>\n"
                   f"Ticket {esc(ticket if ticket is not None else 'DRY')}")
 

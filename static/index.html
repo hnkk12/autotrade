@@ -12,8 +12,10 @@
   <div class="title"><span id="sym">—</span> <span id="tf" class="muted"></span></div>
   <div class="quote"><span id="bid">—</span> / <span id="ask">—</span> <span class="muted">spread</span> <span id="spread">—</span></div>
   <div class="toggles">
-    <button id="tg-reversal_trap" class="toggle" data-name="reversal_trap">Reversal Trap</button>
+    <button id="replay-btn" class="tool" title="Bar replay: chọn 1 nến trong quá khứ rồi cho chart chạy lại từ đó">Replay</button>
+    <button id="tg-trendlines" class="toggle" data-name="trendlines">Trendlines</button>
     <button id="tg-po3" class="toggle" data-name="po3">PO3</button>
+    <button id="tg-atr_channel" class="toggle" data-name="atr_channel">ATR Channel</button>
     <a id="telegram" class="toggle link hidden" target="_blank" rel="noopener">Telegram</a>
   </div>
   <div class="badges">
@@ -23,12 +25,32 @@
   </div>
 </header>
 <main>
-  <div id="chart"></div>
+  <div class="chart-col">
+    <div id="chart"></div>
+    <div id="replay-bar" class="replay-bar hidden">
+      <div class="rp-group">
+        <button id="rp-select" class="rp-btn" title="Chọn nến bắt đầu"><span class="rp-ico">|&#8676;</span> Chọn nến</button>
+        <button id="rp-select-menu" class="rp-btn rp-caret" title="Cách chọn điểm bắt đầu">&#9662;</button>
+      </div>
+      <span class="rp-sep"></span>
+      <button id="rp-play" class="rp-btn" title="Chạy (Shift+↓)">&#9654;</button>
+      <button id="rp-fwd" class="rp-btn" title="Tới 1 nến (Shift+→)">&#9655;|</button>
+      <button id="rp-speed" class="rp-btn" title="Tốc độ: 1x = 1 nến mỗi giây">1x</button>
+      <span class="rp-tf">15m</span>
+      <span class="rp-sep"></span>
+      <button id="rp-exit" class="rp-btn" title="Thoát replay, về chart realtime">&#8677; Về realtime</button>
+      <span id="rp-info" class="rp-info"></span>
+    </div>
+  </div>
   <aside>
     <section>
       <h2>Trạng thái</h2>
       <dl id="status"></dl>
       <div id="error" class="error hidden"></div>
+    </section>
+    <section>
+      <h2>Backtest <span class="muted">(lệnh mô phỏng, giá)</span></h2>
+      <div id="backtest"></div>
     </section>
     <section>
       <h2>Lệnh đang mở <span id="pos-count" class="muted"></span></h2>

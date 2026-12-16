@@ -9,16 +9,27 @@ from collections import deque
 from typing import Any
 
 from fastapi import FastAPI, HTTPException, Request, WebSocket, WebSocketDisconnect
-from fastapi.responses import FileResponse, JSONResponse
+from fastapi.middleware.gzip import GZipMiddleware
+from fastapi.responses import FileResponse, JSONResponse, Response
 from fastapi.staticfiles import StaticFiles
 
 from .config import ROOT, Config
 
 TOGGLES_FILE = ROOT / "data" / "toggles.json"
-INDICATORS = ("reversal_trap", "po3")
+INDICATORS = ("trendlines", "po3", "atr_channel")
+NAMES = {"trendlines": "Trendlines", "po3": "PO3", "atr_channel": "ATR Channel"}
 
 log = logging.getLogger("api")
 STATIC = ROOT / "static"
+
+
+class ReplayRequest:
+    """Web thread asks the bot thread for `count` closed bars; result = (bars, point, digits)."""
+
+    def __init__(self, count: int):
+        self.count = count
+        self.done = threading.Event()
+        self.result: tuple[list, float, int] | None = None
 
 
 class Hub:
@@ -28,32 +39,35 @@ class Hub:
         self.lock = threading.Lock()
         self.clients: set[tuple[asyncio.Queue, asyncio.AbstractEventLoop]] = set()
         self.candles: deque[dict] = deque(maxlen=chart_bars)
-        self.indicator: deque[dict] = deque(maxlen=chart_bars)
-        self.signals: deque[dict] = deque(maxlen=500)
         self.forming: dict | None = None
         self.positions: list[dict] = []
         self.history: list[dict] = []
         self.trades: list[dict] = []
-        self.sim: list[dict] = []
-        self.sim_stats: dict = {}
-        self.sim_skipped: list[list] = []
-        self.po3: deque[dict] = deque(maxlen=chart_bars)
-        self.po3_sim: list[dict] = []
-        self.po3_stats: dict = {}
+        for name in ("tl", "po3", "atc"):  # per indicator: chart points, simulated trades, stats
+            setattr(self, name, deque(maxlen=chart_bars))
+            setattr(self, f"{name}_sim", [])
+            setattr(self, f"{name}_stats", {})
         self.toggles: dict[str, bool] = {}
         self.notifier: Any = None
         self.status: dict[str, Any] = {}
         self.tick: dict | None = None
         self.config: dict = {}
+        self.replay_req: ReplayRequest | None = None
+        self.replay_cache: tuple[Any, bytes] | None = None  # (last bar time, gzip-able JSON)
 
     def snapshot(self) -> dict:
         with self.lock:
-            return {
+            snap = {
                 "type": "snapshot", "config": self.config, "status": dict(self.status),
                 "candles": list(self.candles) + ([self.forming] if self.forming else []),
-                "indicator": list(self.indicator), "signals": list(self.signals),
-                "positions": list(self.positions), "history": list(self.history), "trades": list(self.trades), "sim": list(self.sim), "sim_stats": self.sim_stats, "sim_skipped": list(self.sim_skipped), "po3": list(self.po3), "po3_sim": list(self.po3_sim), "po3_stats": self.po3_stats, "toggles": dict(self.toggles), "tick": self.tick,
+                "positions": list(self.positions), "history": list(self.history), "trades": list(self.trades),
+                "toggles": dict(self.toggles), "tick": self.tick,
             }
+            for name in ("tl", "po3", "atc"):
+                snap[name] = list(getattr(self, name))
+                snap[f"{name}_sim"] = list(getattr(self, f"{name}_sim"))
+                snap[f"{name}_stats"] = getattr(self, f"{name}_stats")
+            return snap
 
     def publish(self, msg: dict) -> None:
         data = json.dumps(msg, separators=(",", ":"))
@@ -103,6 +117,8 @@ def create_app(hub: Hub, cfg: Config) -> FastAPI:
     token = cfg.secrets.web_token
     app = FastAPI(docs_url=None, redoc_url=None, openapi_url=None)
     app.mount("/static", StaticFiles(directory=STATIC), name="static")
+    app.add_middleware(GZipMiddleware, minimum_size=1000)
+    replay_lock = asyncio.Lock()
 
     @app.middleware("http")
     async def no_cache(request: Request, call_next):
@@ -129,6 +145,29 @@ def create_app(hub: Hub, cfg: Config) -> FastAPI:
             raise HTTPException(401, "invalid token")
         return JSONResponse(hub.snapshot())
 
+    def load_replay() -> bytes:
+        from .engine import replay_data
+
+        req = ReplayRequest(cfg.web.replay_bars)
+        hub.replay_req = req
+        if not req.done.wait(30) or not req.result or not req.result[0]:
+            raise HTTPException(503, "MT5 chưa sẵn sàng, thử lại sau")
+        bars, point, digits = req.result
+        cached = hub.replay_cache
+        if cached and cached[0] == (bars[0].time, bars[-1].time):
+            return cached[1]
+        data = json.dumps(replay_data(cfg, bars, point, digits), separators=(",", ":"), allow_nan=False).encode()
+        hub.replay_cache = ((bars[0].time, bars[-1].time), data)
+        return data
+
+    @app.get("/api/replay")
+    async def replay(request: Request):
+        if not ok(request.query_params.get("token"), request.headers):
+            raise HTTPException(401, "invalid token")
+        async with replay_lock:
+            data = await asyncio.to_thread(load_replay)
+        return Response(data, media_type="application/json")
+
     @app.post("/api/toggle")
     async def toggle(request: Request):
         if not ok(request.query_params.get("token"), request.headers):
@@ -143,7 +182,7 @@ def create_app(hub: Hub, cfg: Config) -> FastAPI:
         save_toggles(snapshot)
         log.warning("indicator %s turned %s from web UI", name, "ON" if enabled else "OFF")
         if hub.notifier is not None:
-            hub.notifier.info(f"{'PO3' if name == 'po3' else 'Reversal Trap'} được {'BẬT' if enabled else 'TẮT'} từ web")
+            hub.notifier.info(f"{NAMES[name]} được {'BẬT' if enabled else 'TẮT'} từ web")
         hub.publish({"type": "toggles", "toggles": snapshot})
         return JSONResponse(snapshot)
 

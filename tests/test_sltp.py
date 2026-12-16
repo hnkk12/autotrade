@@ -2,10 +2,9 @@ from types import SimpleNamespace as NS
 
 import pytest
 
-from bot.config import Config, RiskCfg
+from bot.config import Config
 from bot.executor import (ORDER_FILLING_FOK, ORDER_FILLING_IOC, ORDER_FILLING_RETURN, RETCODE_DONE,
                           RETCODE_INVALID_FILL, Executor, calc_sltp, check_stops, filling_candidates)
-from bot.risk import RiskManager
 from bot.storage import Storage
 
 INFO = NS(digits=3, point=0.001, trade_stops_level=0, filling_mode=1, volume_min=0.01, volume_max=200,
@@ -96,9 +95,9 @@ def test_live_request_fields(db):
     assert req["type"] == 0 and req["price"] == 2650.2
     assert req["sl"] == 2635.2 and req["tp"] == 2665.2
     assert req["type_filling"] == ORDER_FILLING_FOK
-    assert req["magic"] == 260601 and req["deviation"] == 20 and req["volume"] == 0.01
+    assert req["magic"] == 260600 and req["deviation"] == 20 and req["volume"] == 0.01
     assert res["ticket"] == 555 and res["entry"] == 2650.25
-    row = db.open_trades(False, "reversal_trap")[0]
+    row = db.open_trades(False, "default")[0]
     assert row["ticket"] == 555 and row["direction"] == "BUY" and '"basis"' in row["indicator"]
 
 
@@ -116,7 +115,7 @@ def test_live_error_retcode_logged_no_db(db):
     ex = Executor(cfg(False), client, db)
     assert ex.open("BUY", 0, {}) is None
     assert "retcode=10019" in ex.last_error and "No money" in ex.last_error
-    assert db.open_trades(False, "reversal_trap") == []
+    assert db.open_trades(False, "default") == []
 
 
 def test_stops_too_close_skips_send(db):
@@ -150,23 +149,6 @@ def test_dry_run_sell_closes_on_sl(db):
     row = db.recent_trades(1, True)[0]
     assert row["result"] == "SL" and row["profit"] < 0
 
-
-# ---------- risk ----------
-
-def test_risk_rules():
-    r = RiskManager(RiskCfg(max_open_positions=1, max_spread=0.5, cooldown_bars=2, max_daily_loss=50,
-                            block_same_direction=True), 900)
-    assert r.check("BUY", 9000, 0.6, [], 1, 0) .startswith("spread")
-    assert r.check("BUY", 9000, 0.2, ["SELL"], 1, 0).startswith("max open")
-    r.cfg.max_open_positions = 5
-    assert r.check("BUY", 9000, 0.2, ["BUY"], 1, 0).startswith("already")
-    assert r.check("BUY", 9000, 0.2, [], 1, 0) is None
-    r.record_order(9000)
-    assert r.check("BUY", 9900, 0.2, [], 1, 0).startswith("cooldown")
-    assert r.check("BUY", 10800, 0.2, [], 1, 0) is None
-    assert r.check("BUY", 10800, 0.2, [], 1, -50).startswith("daily loss")
-    assert r.check("BUY", 10800, 0.2, [], 1, 10).startswith("daily loss")  # still halted same day
-    assert r.check("BUY", 10800, 0.2, [], 2, 0) is None  # next day resumes
 
 
 # ---------- simulated SL/TP for historical signals ----------
@@ -204,22 +186,6 @@ def test_signal_skipped_within_20_bars_after_sl():
     assert list(s.skipped) == [(1800 + 19 * 900, "sl"), (1800 + 5 * 900, "sl")]
 
 
-def test_risk_blocks_after_recent_sl():
-    r = RiskManager(RiskCfg(sl_cooldown_bars=20, max_spread=0), 900)
-    assert r.check("BUY", 19 * 900, 0.2, [], 1, 0, last_sl_bar=0).startswith("SL hit 19 bars ago")
-    assert r.check("BUY", 20 * 900, 0.2, [], 1, 0, last_sl_bar=0) is None
-    assert r.check("BUY", 20 * 900, 0.2, [], 1, 0, last_sl_bar=None) is None
-
-
-def test_trend_filter_blocks_counter_trend_only():
-    from bot.strategy import trend_blocked
-
-    # basis rose 6 over the window, ATR 5, k=1 -> uptrend: SELL blocked, BUY allowed
-    assert trend_blocked("SELL", 106, 100, 5, 1.0)
-    assert not trend_blocked("BUY", 106, 100, 5, 1.0)
-    assert not trend_blocked("SELL", 104, 100, 5, 1.0)
-    assert trend_blocked("BUY", 94, 100, 5, 1.0)
-    assert not trend_blocked("SELL", 94, 100, 5, 1.0)
 
 
 
@@ -233,7 +199,7 @@ def test_sltp_aligned_to_actual_fill(db):
     assert mod["action"] == 6 and mod["position"] == 555
     assert (mod["sl"], mod["tp"]) == (2635.37, 2665.37)  # 15 / 15 from the real fill (Config default TP 15)
     assert (res["entry"], res["sl"], res["tp"]) == (2650.37, 2635.37, 2665.37)
-    row = db.open_trades(False, "reversal_trap")[0]
+    row = db.open_trades(False, "default")[0]
     assert (row["open_price"], row["sl"], row["tp"]) == (2650.37, 2635.37, 2665.37)
 
 

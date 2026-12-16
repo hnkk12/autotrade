@@ -61,11 +61,28 @@ def test_dry_tp_and_error_messages(tmp_path):
     cfg = Config()
     tg = Capture()
     c = Client()
-    ex = Executor(cfg, c, Storage(str(tmp_path / "t.db")), notifier=tg)
-    ex.open("SELL", 0, {})  # dry: entry 2650.0, TP 15 below (Config default)
+    ex = Executor(cfg, c, Storage(str(tmp_path / "t.db")), cfg.trendlines.trade, "trendlines", notifier=tg)
+    ex.open("SELL", 0, {}, sl_dist=15, tp_dist=15)  # dry: entry 2650.0, TP 15 below
     c.t = NS(bid=2634.8, ask=2635.0, time=2)
     ex.sync(c.t)
-    assert "VÀO LỆNH SELL" in tg.msgs[0] and "Reversal Trap" in tg.msgs[0]
+    assert "VÀO LỆNH SELL" in tg.msgs[0] and "Trendlines" in tg.msgs[0]
     assert "TAKE PROFIT" in tg.msgs[-1] and "+15.00 giá" in tg.msgs[-1]
     ex._fail("boom <x>")
     assert "LỖI" in tg.msgs[-1] and "&lt;x&gt;" in tg.msgs[-1]
+
+
+def test_atr_channel_alerts(tmp_path):
+    cfg = Config()
+    tg = Capture()
+    c = Client()
+    ex = Executor(cfg, c, Storage(str(tmp_path / "t.db")), cfg.atr_channel.trade, "atr_channel", notifier=tg)
+    ex.open("BUY", 0, {}, sl_dist=25, tp_dist=15)  # dry: entry 2650.2
+    assert "VÀO LỆNH BUY" in tg.msgs[0] and "ATR Channel" in tg.msgs[0]
+    assert "2625.200" in tg.msgs[0] and "2665.200" in tg.msgs[0]
+    pos = ex.sync(c.tick())[0]
+    ex.close(pos, "REVERSE")  # opposite signal
+    assert "ĐẢO LỆNH" in tg.msgs[-1] and "ATR Channel" in tg.msgs[-1]
+    ex.open("SELL", 900, {}, sl_dist=25, tp_dist=15)  # entry 2650.0, TP 2635.0
+    c.t = NS(bid=2634.8, ask=2634.9, time=2)
+    ex.sync(c.t)
+    assert "TAKE PROFIT" in tg.msgs[-1] and "ATR Channel" in tg.msgs[-1]

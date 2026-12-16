@@ -85,22 +85,24 @@ class PositionBoxes extends BasePrimitive {
         if (i2 + 10 < range.from) continue;
         const x1 = this.x(i1), x2r = this.x(i2);
         const x2 = x2r == null ? null : Math.max(x2r, x1 + this.minWidth);
-        const ye = this.y(b.entry), ys = this.y(b.sl), yt = b.tp ? this.y(b.tp) : null;
-        if ([x1, x2, ye, ys].some(v => v == null)) continue;
-        const a = b.faint ? '24' : b.closed ? '38' : '4d';
+        const ye = this.y(b.entry), ys = b.sl ? this.y(b.sl) : null, yt = b.tp ? this.y(b.tp) : null;
+        if ([x1, x2, ye].some(v => v == null) || (ys == null && yt == null)) continue;
+        const a = b.faint ? '33' : b.closed ? '40' : '55';
         const L = Math.round(x1 * hr), W = Math.round((x2 - x1) * hr);
         if (yt != null) {
           ctx.fillStyle = this.up + a;
           ctx.fillRect(L, Math.min(ye, yt) * vr, W, Math.abs(yt - ye) * vr);
         }
-        ctx.fillStyle = this.dn + a;
-        ctx.fillRect(L, Math.min(ye, ys) * vr, W, Math.abs(ys - ye) * vr);
+        if (ys != null) {
+          ctx.fillStyle = this.dn + a;
+          ctx.fillRect(L, Math.min(ye, ys) * vr, W, Math.abs(ys - ye) * vr);
+        }
         ctx.fillStyle = b.closed ? '#9aa0aa80' : '#d4d8e0';
         ctx.fillRect(L, Math.round(ye * vr) - Math.round(hr / 2), W, Math.max(1, Math.round(hr)));
         if (b.label) {
           ctx.font = `${11 * vr}px system-ui, sans-serif`;
           ctx.fillStyle = b.labelColor || '#d4d8e0';
-          const above = b.direction === 'BUY' ? Math.min(ye, yt ?? ye) : Math.min(ye, ys);
+          const above = b.direction === 'BUY' ? Math.min(ye, yt ?? ye) : Math.min(ye, ys ?? ye);
           ctx.fillText(b.label, L + 4 * hr, (above - 4) * vr);
         }
       }

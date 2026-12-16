@@ -16,24 +16,25 @@ TIMEFRAME_SECONDS = {
 }
 
 
-class IndicatorCfg(BaseModel):
-    envelope_len: int = 55
-    multiplier: float = 4.0
-    trap_window: int = 10
-    signal_gap: int = 10
-    rsi_len: int = 20
-    stop_mult: float = 0.5
-    max_bars: int = 5000
-
-
 class TradeCfg(BaseModel):
     lot: float = 0.01
     sl_distance: float = 15.0
     tp_distance: float = 15.0
     deviation: int = 20
-    magic: int = 260601
-    comment: str = "reversal_trap"
+    magic: int = 260600
+    comment: str = "autotrade"
     max_signal_age_sec: int = 120
+
+
+class TrendlinesCfg(BaseModel):
+    length: int = 14  # swing detection lookback
+    mult: float = 1.0  # slope = ATR(length) / length * mult
+    sl: float = 10.0  # price units, 0 = no SL
+    tp: float = 10.0  # price units, 0 = no TP
+    mode: str = "reverse"  # reverse: opposite signal closes and flips | independent: every signal its own order
+    max_open: int = 1  # independent mode only: max open positions, 0 = unlimited
+    max_spread: float = 0.0
+    trade: TradeCfg = TradeCfg(sl_distance=10.0, tp_distance=10.0, magic=260604, comment="trendlines")
 
 
 class Po3Cfg(BaseModel):
@@ -51,21 +52,29 @@ class Po3Cfg(BaseModel):
     trade: TradeCfg = TradeCfg(sl_distance=15.0, tp_distance=10.0, magic=260602, comment="po3")
 
 
-class RiskCfg(BaseModel):
-    max_open_positions: int = 3
-    block_same_direction: bool = False
-    max_spread: float = 0.5
-    cooldown_bars: int = 0
-    sl_cooldown_bars: int = 20
-    trend_filter_bars: int = 20
-    trend_filter_atr: float = 1.0
-    max_daily_loss: float = 50.0
+class AtrChannelCfg(BaseModel):
+    length: int = 100
+    mult: float = 2.5
+    tp: float = 0.0  # fixed TP distance in price units, 0 = no TP (exit on SL or the opposite signal)
+    sl_atr: float = 3.0  # SL = sl_atr x ATR14 ...
+    sl: float = 25.0  # ... capped at this many price units (sl_atr 0 -> fixed SL of this size), 0 = no SL
+    ema_filter: int = 800  # only BUY above / SELL below this EMA of close (M15 EMA800 ~ H1 EMA200), 0 = off
+    max_daily_loss: float = 50.0  # stop opening new ATR Channel trades for the rest of the day, 0 = off
+    max_spread: float = 0.0
+    trade: TradeCfg = TradeCfg(sl_distance=0.0, tp_distance=15.0, magic=260603, comment="atr_channel")
 
 
 class WebCfg(BaseModel):
     host: str = "127.0.0.1"
     port: int = 8000
     chart_bars: int = 5000
+    replay_bars: int = 30000  # history loaded for the web bar replay (~15 months of M15)
+    stats_bars: int = 26000   # bars simulated at startup for the backtest table (~1 year of M15)
+
+    @property
+    def shown_bars(self) -> int:
+        """Bars on the live chart: the whole backtest year, so the table and the chart match."""
+        return max(self.chart_bars, self.stats_bars)
     history_limit: int = 50
     tick_throttle_ms: int = 250
 
@@ -104,11 +113,11 @@ class Config(BaseModel):
     poll_interval_ms: int = 100
     dry_run: bool = True
     allow_real_account: bool = False
-    indicator: IndicatorCfg = IndicatorCfg()
-    trade: TradeCfg = TradeCfg()
+    trade: TradeCfg = TradeCfg()  # defaults for tools/tests; each indicator has its own trade section
     po3: Po3Cfg = Po3Cfg()
-    enabled: dict[str, bool] = {"reversal_trap": True, "po3": False}
-    risk: RiskCfg = RiskCfg()
+    atr_channel: AtrChannelCfg = AtrChannelCfg()
+    trendlines: TrendlinesCfg = TrendlinesCfg()
+    enabled: dict[str, bool] = {"trendlines": False, "po3": False, "atr_channel": False}
     web: WebCfg = WebCfg()
     storage: StorageCfg = StorageCfg()
     reconnect: ReconnectCfg = ReconnectCfg()

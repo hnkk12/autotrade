@@ -3,40 +3,6 @@ from __future__ import annotations
 from collections import deque
 
 from .candles import Bar
-from .indicator import IndicatorPoint
-
-
-def signal_direction(p: IndicatorPoint) -> str | None:
-    """BUY on displayed bull trap, SELL on displayed bear trap, nothing if both fire on one bar."""
-    if p.bull_signal and p.bear_signal:
-        return None
-    if p.bull_signal:
-        return "BUY"
-    if p.bear_signal:
-        return "SELL"
-    return None
-
-
-def signal_event(p: IndicatorPoint) -> list[dict]:
-    out = []
-    for side, flag in (("BUY", p.bull_signal), ("SELL", p.bear_signal)):
-        if flag:
-            out.append({"time": p.time, "direction": side, "win_prob": p.win_prob,
-                        "rsi": None if p.rsi != p.rsi else round(p.rsi)})
-    return out
-
-
-def trend_blocked(direction: str, basis_now: float, basis_ago: float, atr: float, k: float) -> bool:
-    """Counter-trend filter: no SELL while basis rose more than k*ATR, no BUY while it fell more than k*ATR."""
-    slope = basis_now - basis_ago
-    if direction == "SELL":
-        return slope > k * atr
-    return slope < -k * atr
-
-
-def entry_snapshot(p: IndicatorPoint) -> dict:
-    d = p.to_dict()
-    return {k: d[k] for k in ("time", "basis", "upper", "lower", "rsi", "atr", "rsi_bucket", "win_prob")}
 
 
 class SimTrades:

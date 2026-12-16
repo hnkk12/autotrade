@@ -147,22 +147,30 @@ class Po3Sim:
     that open ("REV"); a same-side line keeps it. SL/TP checked on bar ranges, SL first if both are hit.
     """
 
-    def __init__(self, point: float, digits: int, keep: int = 2000):
+    def __init__(self, point: float, digits: int, keep: int = 2000, max_daily_loss: float = 0.0):
         self.point, self.digits = point, digits
+        self.max_daily_loss = max_daily_loss  # price units; stop opening for the rest of the UTC day
+        self.day_pnl: dict[int, float] = {}
+        self.pending_open = True
         self.pending = 0
         self.pending_time = 0
         self.pending_dist: tuple[float, float | None] = (0.0, None)
         self.open: dict | None = None
         self.closed: deque[dict] = deque(maxlen=keep)
 
-    def on_signal(self, event: int, signal_time: int, sl_dist: float, tp_dist: float | None) -> None:
+    def on_signal(self, event: int, signal_time: int, sl_dist: float | None, tp_dist: float | None,
+                  open_new: bool = True) -> None:
+        """open_new=False: the signal only closes an opposite trade (e.g. filtered signal)."""
         self.pending, self.pending_time, self.pending_dist = event, signal_time, (sl_dist, tp_dist)
+        self.pending_open = open_new
 
     def _close(self, t: dict, time_: int, px: float, result: str) -> None:
         sign = 1 if t["direction"] == "BUY" else -1
         t.update(close_time=time_, close_price=round(px, self.digits), result=result,
                  pnl=round((px - t["open_price"]) * sign, self.digits))
         self.closed.append(t)
+        day = time_ // 86400
+        self.day_pnl[day] = self.day_pnl.get(day, 0.0) + t["pnl"]
 
     def on_bar(self, b: Bar) -> None:
         spr = b.spread * self.point
@@ -171,22 +179,24 @@ class Po3Sim:
             if self.open and self.open["direction"] != d:
                 self._close(self.open, b.time, b.open if self.open["direction"] == "BUY" else b.open + spr, "REV")
                 self.open = None
-            if self.open is None:
+            halted = self.max_daily_loss > 0 and self.day_pnl.get(b.time // 86400, 0.0) <= -self.max_daily_loss
+            if self.open is None and self.pending_open and not halted:
                 e = b.open + spr if d == "BUY" else b.open
                 s = 1 if d == "BUY" else -1
                 sl_d, tp_d = self.pending_dist
                 self.open = {"signal_time": self.pending_time, "direction": d, "open_time": b.time,
-                             "open_price": round(e, self.digits), "sl": round(e - s * sl_d, self.digits),
+                             "open_price": round(e, self.digits),
+                             "sl": round(e - s * sl_d, self.digits) if sl_d else None,
                              "tp": round(e + s * tp_d, self.digits) if tp_d else None}
             self.pending = 0
         t = self.open
         if t is None:
             return
-        has_tp = t["tp"] is not None
+        has_tp, has_sl = t["tp"] is not None, t["sl"] is not None
         if t["direction"] == "BUY":
-            hit_sl, hit_tp = b.low <= t["sl"], has_tp and b.high >= t["tp"]
+            hit_sl, hit_tp = has_sl and b.low <= t["sl"], has_tp and b.high >= t["tp"]
         else:
-            hit_sl, hit_tp = b.high + spr >= t["sl"], has_tp and b.low + spr <= t["tp"]
+            hit_sl, hit_tp = has_sl and b.high + spr >= t["sl"], has_tp and b.low + spr <= t["tp"]
         if hit_sl or hit_tp:
             self._close(t, b.time, t["sl"] if hit_sl else t["tp"], "SL" if hit_sl else "TP")
             self.open = None

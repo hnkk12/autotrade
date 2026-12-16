@@ -62,7 +62,7 @@ def setup_logging(cfg: Config, hub: Hub) -> None:
 def main() -> None:
     cfg = load_config()
     _lock = single_instance_lock()  # noqa: F841 (held for process lifetime)
-    hub = Hub(cfg.web.chart_bars)
+    hub = Hub(cfg.web.shown_bars)
     hub.toggles = load_toggles(cfg.enabled)
     setup_logging(cfg, hub)
     log = logging.getLogger("main")

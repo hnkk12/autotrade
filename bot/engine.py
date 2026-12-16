@@ -1,29 +1,25 @@
 from __future__ import annotations
 
 import logging
+import math
 import threading
 import time
-from collections import deque
 from typing import Any
 
 from .api import Hub
+from .atr_channel import AtrChannel, ChannelPoint
 from .candles import Bar, CandleBook
 from .config import Config
 from .executor import Executor
-from .indicator import IndicatorPoint, ReversalTrap
 from .mt5_client import Mt5Client
 from .notify import NullNotifier, Telegram
 from .po3 import Po3, Po3Point, Po3Sim, reverse_plan, sltp_distances
-from .risk import RiskManager
 from .storage import Storage
-from .strategy import SimTrades, entry_snapshot, signal_direction, signal_event, trend_blocked
+from .strategy import SimTrades
+from .trendlines import TrendBreaks, TrendPoint
 
 log = logging.getLogger("bot")
-
-
-def _ind_dict(p: IndicatorPoint) -> dict:
-    d = p.to_dict()
-    return {"time": d["time"], "basis": d["basis"], "upper": d["upper"], "lower": d["lower"]}
+NAMES = {"trendlines": "Trendlines", "po3": "PO3", "atr_channel": "ATR Channel"}
 
 
 class Bot:
@@ -37,27 +33,29 @@ class Bot:
         self.stop = stop
         self.client = client or Mt5Client(cfg, stop, on_status=self._on_mt5_status)
         self.db = storage or Storage(str(cfg.storage.db_path))
-        self.exec = Executor(cfg, self.client, self.db, notifier=self.tg)
+        self.tl_exec = Executor(cfg, self.client, self.db, cfg.trendlines.trade, "trendlines", notifier=self.tg)
         self.po3_exec = Executor(cfg, self.client, self.db, cfg.po3.trade, "po3", notifier=self.tg)
+        self.atc_exec = Executor(cfg, self.client, self.db, cfg.atr_channel.trade, "atr_channel", notifier=self.tg)
+        self.executors = (self.tl_exec, self.po3_exec, self.atc_exec)
+        self.tl: TrendBreaks | None = None
+        self.tl_sim: Po3Sim | SimTrades | None = None
         self.po3: Po3 | None = None
         self.po3_sim: Po3Sim | None = None
-        self.risk = RiskManager(cfg.risk, cfg.tf_seconds)
+        self.atc: AtrChannel | None = None
+        self.atc_sim: Po3Sim | None = None
+        self._last: tuple[TrendPoint, Po3Point, ChannelPoint] | None = None
         self.book = CandleBook(cfg.tf_seconds, cfg.warmup_bars + 10)
-        self.ind: ReversalTrap | None = None
-        self.sim: SimTrades | None = None
-        self.basis_hist: deque[float] = deque(maxlen=cfg.risk.trend_filter_bars + 1)
-        self.trend_block = False
         self.positions: list[dict] = []
         self.last_tick: Any = None
         self._last_tick_pub = 0.0
         self._last_slow = 0.0
         self._history_sig: Any = None
         self.need_warmup = True
-        hub.config = {k: v for k, v in cfg.public().items() if k in ("symbol", "timeframe", "dry_run", "trade",
-                                                                       "risk", "indicator", "po3")}
+        hub.config = {k: v for k, v in cfg.public().items() if k in ("symbol", "timeframe", "dry_run", "trendlines",
+                                                                       "po3", "atr_channel")}
         hub.config["tf_seconds"] = cfg.tf_seconds
         self._set_status(dry_run=cfg.dry_run, symbol=cfg.symbol, timeframe=cfg.timeframe, mt5_connected=False,
-                         mt5_status="starting", halted=False)
+                         mt5_status="starting")
 
     # ---- helpers ----
 
@@ -87,6 +85,7 @@ class Bot:
                     break
                 if self.need_warmup:
                     self.warmup()
+                self._serve_replay()
                 tick = self.client.tick()
                 if tick is not None:
                     self.on_tick(tick)
@@ -103,7 +102,7 @@ class Bot:
         log.info("bot stopped")
 
     def warmup(self) -> None:
-        n = self.cfg.warmup_bars
+        n = max(self.cfg.warmup_bars, self.cfg.web.stats_bars)
         rates = self.client.rates(0, n + 1)
         if not rates or len(rates) < 2:
             log.error("warmup: no rates")
@@ -111,44 +110,27 @@ class Bot:
             return
         closed, forming = rates[:-1], rates[-1]
         info = self.client.symbol_info()
-        if info is not None:
-            self.hub.config["digits"] = info.digits
-        self.ind = ReversalTrap(self.cfg.indicator)
-        c3 = self.cfg.po3
-        self.po3 = Po3(c3.accum_bars, c3.atr_period, c3.trail_mult, c3.session_tz_hours, c3.session,
-                       c3.day_start_utc, c3.anchor_day)
-        self.po3_sim = Po3Sim(info.point if info else 0.001, info.digits if info else 3)
-        self.basis_hist.clear()
-        t = self.cfg.trade
-        self.sim = SimTrades(t.sl_distance, t.tp_distance, info.point if info else 0.001, info.digits if info else 3,
-                             self.cfg.tf_seconds, self.cfg.risk.sl_cooldown_bars)
-        points, po3_points = [], []
-        for i, b in enumerate(closed):
-            p, q = self._step(b, len(closed) - i)
-            points.append(p)
-            po3_points.append(q)
+        point, digits = (info.point, info.digits) if info is not None else (0.001, 3)
+        self.hub.config["digits"] = digits
+        self.hub.config["stats_from"] = closed[0].time
+        self._build(point, digits)
+        points = [self._step(b) for b in closed]
         self.book.load(closed, forming)
-        keep = self.cfg.web.chart_bars
-        first_time = closed[-keep].time if len(closed) >= keep else closed[0].time
+        keep = self.cfg.web.shown_bars
         with self.hub.lock:
             self.hub.candles.clear()
             self.hub.candles.extend(b.to_dict() for b in closed[-keep:])
-            self.hub.indicator.clear()
-            self.hub.indicator.extend(_ind_dict(p) for p in points[-keep:])
-            self.hub.po3.clear()
-            self.hub.po3.extend(q.to_dict() for q in po3_points[-keep:])
-            self.hub.signals.clear()
-            for p in points:
-                if p.time >= first_time:
-                    self.hub.signals.extend(signal_event(p))
+            for name in ("tl", "po3", "atc"):
+                getattr(self.hub, name).clear()
+            for t, q, c in points[-keep:]:
+                self.hub.tl.append(t.to_dict())
+                self.hub.po3.append(q.to_dict())
+                self.hub.atc.append(c.to_dict())
             self.hub.forming = forming.to_dict()
         self._update_sim()
         self.need_warmup = False
         self._announce()
-        last = points[-1]
-        log.info("warmup done: %d bars, last=%s basis=%.3f upper=%.3f lower=%.3f rsi=%.2f", len(closed),
-                 time.strftime("%Y-%m-%d %H:%M", time.gmtime(last.time)), last.basis, last.upper, last.lower,
-                 last.rsi)
+        log.info("warmup done: %d bars, last=%s", len(closed), time.strftime("%Y-%m-%d %H:%M", time.gmtime(closed[-1].time)))
         self.hub.publish(self.hub.snapshot())
 
     def _announce(self) -> None:
@@ -160,44 +142,65 @@ class Bot:
         self.tg.mode_label = " · DRY_RUN" if self.cfg.dry_run else (" · DEMO" if demo else " · TÀI KHOẢN THẬT")
         with self.hub.lock:
             t = dict(self.hub.toggles)
-        self.tg.info(f"Bot khởi động: {self.cfg.symbol} {self.cfg.timeframe}, "
-                     f"Reversal Trap {'BẬT' if t.get('reversal_trap') else 'TẮT'}, PO3 {'BẬT' if t.get('po3') else 'TẮT'}"
-                     + (f", tài khoản {acc.login}" if acc else ""))
+        states = ", ".join(f"{label} {'BẬT' if t.get(k) else 'TẮT'}" for k, label in NAMES.items())
+        self.tg.info(f"Bot khởi động: {self.cfg.symbol} {self.cfg.timeframe}, {states}")  # no account number: may be a public channel
+        if acc:
+            log.info("account %s", acc.login)
 
-    def _step(self, b: Bar, bars_from_live: int) -> tuple[IndicatorPoint, Po3Point]:
-        assert self.ind is not None and self.sim is not None and self.po3 is not None and self.po3_sim is not None
+    def _build(self, point: float, digits: int, keep: int = 5000) -> None:
+        """Fresh indicators and chart simulations."""
+        ct, c3, ca = self.cfg.trendlines, self.cfg.po3, self.cfg.atr_channel
+        self.tl = TrendBreaks(ct.length, ct.mult)
+        self.tl_sim = (Po3Sim(point, digits, keep) if ct.mode == "reverse"
+                       else SimTrades(ct.sl, ct.tp, point, digits, self.cfg.tf_seconds, keep=keep))
+        self.po3 = Po3(c3.accum_bars, c3.atr_period, c3.trail_mult, c3.session_tz_hours, c3.session,
+                       c3.day_start_utc, c3.anchor_day)
+        self.po3_sim = Po3Sim(point, digits, keep)
+        self.atc = AtrChannel(ca.length, ca.mult, 14, ca.ema_filter)
+        self.atc_sim = Po3Sim(point, digits, keep, max_daily_loss=ca.max_daily_loss)
+
+    def _serve_replay(self) -> None:
+        """Hand closed bars to a waiting replay request (MT5 is only touched from this thread)."""
+        req = self.hub.replay_req
+        if req is None or req.done.is_set():
+            return
+        bars = self.client.rates(1, req.count)
+        info = self.client.symbol_info()
+        req.result = (bars or [], *((info.point, info.digits) if info is not None else (0.001, 3)))
+        req.done.set()
+
+    def _step(self, b: Bar) -> tuple[TrendPoint, Po3Point, ChannelPoint]:
+        """Advance every indicator and its chart simulation by one closed bar."""
+        assert self.tl and self.tl_sim and self.po3 and self.po3_sim and self.atc and self.atc_sim
+        self.tl_sim.on_bar(b)
         self.po3_sim.on_bar(b)
+        self.atc_sim.on_bar(b)
+        t = self.tl.update(b)
+        if t.event:
+            ct = self.cfg.trendlines
+            if isinstance(self.tl_sim, Po3Sim):
+                self.tl_sim.on_signal(t.event, t.time, ct.sl or None, ct.tp or None)
+            elif not ct.max_open or len(self.tl_sim.open) + len(self.tl_sim.pending) < ct.max_open:
+                self.tl_sim.on_signal("BUY" if t.event == 1 else "SELL", t.time)
         q = self.po3.update(b)
         dist = self._po3_dist(q) if q.event else None
         if dist:
             self.po3_sim.on_signal(q.event, q.time, *dist)
-        self.sim.on_bar(b)
-        p = self.ind.update(b, bars_from_live)
-        self.basis_hist.append(p.basis)
-        d = signal_direction(p)
-        self.trend_block = bool(d) and self._trend_blocked(d, p)
-        if self.trend_block:
-            self.sim.skip(p.time, "trend")
-        elif d:
-            self.sim.on_signal(d, p.time)
-        return p, q
-
-    def _trend_blocked(self, direction: str, p: IndicatorPoint) -> bool:
-        r = self.cfg.risk
-        if r.trend_filter_bars <= 0 or len(self.basis_hist) <= r.trend_filter_bars:
-            return False
-        atr = (p.upper - p.basis) / self.cfg.indicator.multiplier
-        return trend_blocked(direction, p.basis, self.basis_hist[0], atr, r.trend_filter_atr)
+        c = self.atc.update(b)
+        if c.event:
+            dist = self._atc_dist(c)
+            if dist:
+                self.atc_sim.on_signal(c.event, c.time, *dist, open_new=not c.blocked)
+        self._last = (t, q, c)
+        return t, q, c
 
     def _update_sim(self) -> None:
-        assert self.sim is not None
         with self.hub.lock:
-            start = self.hub.candles[0]["time"] if self.hub.candles else 0
-            self.hub.sim = self.sim.all(start)
-            self.hub.sim_skipped = [list(x) for x in self.sim.skipped if x[0] >= start]
-            self.hub.sim_stats = self.sim.stats(start)
-            self.hub.po3_sim = self.po3_sim.all(start) if self.po3_sim else []
-            self.hub.po3_stats = self.po3_sim.stats(start) if self.po3_sim else {}
+            # the web backtest table covers up to 1 year, so send a little over a year of simulated trades
+            start = self.hub.candles[-1]["time"] - 380 * 86400 if self.hub.candles else 0
+            for name, sim in (("tl", self.tl_sim), ("po3", self.po3_sim), ("atc", self.atc_sim)):
+                setattr(self.hub, f"{name}_sim", sim.all(start) if sim else [])
+                setattr(self.hub, f"{name}_stats", sim.stats(start) if sim else {})
 
     def on_tick(self, tick: Any) -> None:
         self.last_tick = tick
@@ -218,7 +221,7 @@ class Bot:
             self.hub.publish({"type": "tick", "tick": t, "candle": self.hub.forming})
 
     def check_bars(self) -> None:
-        if self.ind is None:
+        if self.tl is None:
             return
         head = self.client.rates(0, 2)
         if not head:
@@ -259,21 +262,57 @@ class Bot:
         return tick
 
     def on_closed_bar(self, b: Bar, latest: bool) -> None:
-        p, q = self._step(b, 0)
-        ev = signal_event(p)
+        t, q, c = self._step(b)
         with self.hub.lock:
             self.hub.candles.append(b.to_dict())
-            self.hub.indicator.append(_ind_dict(p))
+            self.hub.tl.append(t.to_dict())
             self.hub.po3.append(q.to_dict())
-            self.hub.signals.extend(ev)
+            self.hub.atc.append(c.to_dict())
         self._update_sim()
-        self.hub.publish({"type": "bar", "candle": b.to_dict(), "indicator": _ind_dict(p), "signals": ev,
-                          "po3": q.to_dict(), "sim": self.hub.sim, "sim_stats": self.hub.sim_stats,
-                          "sim_skipped": self.hub.sim_skipped, "po3_sim": self.hub.po3_sim,
-                          "po3_stats": self.hub.po3_stats})
-        self.on_trap_signal(b, p, latest)
+        h = self.hub
+        self.hub.publish({"type": "bar", "candle": b.to_dict(), "tl": t.to_dict(), "po3": q.to_dict(),
+                          "atc": c.to_dict(), "tl_sim": h.tl_sim, "tl_stats": h.tl_stats, "po3_sim": h.po3_sim,
+                          "po3_stats": h.po3_stats, "atc_sim": h.atc_sim, "atc_stats": h.atc_stats})
+        log.info("bar %s O%.3f H%.3f L%.3f C%.3f | trendlines %s | PO3 %s | ATR Channel %s",
+                 time.strftime("%Y-%m-%d %H:%M", time.gmtime(b.time)), b.open, b.high, b.low, b.close,
+                 {1: "B", -1: "S"}.get(t.event, "-"), {1: "blue", -1: "red"}.get(q.event, "-"),
+                 {1: "B", -1: "S"}.get(c.event, "-"))
+        if t.event:
+            self.on_tl_event(b, t, latest)
         if q.event:
             self.on_po3_event(b, q, latest)
+        if c.event:
+            self.on_atc_event(b, c, latest)
+
+    # ---- per indicator ----
+
+    def on_tl_event(self, b: Bar, t: TrendPoint, latest: bool) -> None:
+        ct = self.cfg.trendlines
+        direction = "BUY" if t.event == 1 else "SELL"
+        log.info("Trendlines %s break on bar %s", "B" if t.event == 1 else "S",
+                 time.strftime("%Y-%m-%d %H:%M", time.gmtime(b.time)))
+        dist = (ct.sl or None, ct.tp or None)
+        if ct.mode == "reverse":
+            self._reverse_trade("trendlines", "Trendlines", self.tl_exec, ct.max_spread, ct.trade.max_signal_age_sec,
+                                t.event, b, latest, dist, {})
+            return
+        if not self.enabled("trendlines"):
+            log.info("Trendlines disabled, %s not traded", direction)
+            return
+        tick = self._fresh_tick(b, f"Trendlines {direction}", ct.trade.max_signal_age_sec, latest)
+        if tick is None:
+            return
+        if ct.max_spread > 0 and tick.ask - tick.bid > ct.max_spread:
+            log.info("Trendlines %s skipped: spread %.3f > %s", direction, tick.ask - tick.bid, ct.max_spread)
+            return
+        if not self._sync_positions(tick):
+            self.tg.error(f"Trendlines {direction}: không đọc được lệnh đang mở từ MT5, bỏ qua tín hiệu")
+            return
+        mine = [x for x in self.positions if x["source"] == "trendlines"]
+        if ct.max_open and len(mine) >= ct.max_open:
+            log.info("Trendlines %s skipped: %d/%d positions open", direction, len(mine), ct.max_open)
+            return
+        self._open(self.tl_exec, "trendlines", direction, b, tick, dist, {})
 
     def _po3_dist(self, q: Po3Point) -> tuple[float, float | None] | None:
         c3 = self.cfg.po3
@@ -281,106 +320,95 @@ class Bot:
                               c3.trade.sl_distance, c3.trade.tp_distance)
 
     def on_po3_event(self, b: Bar, q: Po3Point, latest: bool) -> None:
-        direction = "BUY" if q.event == 1 else "SELL"
         log.info("PO3 %s line (%s) on bar %s, trail=%s", "blue" if q.event == 1 else "red", q.phase,
                  time.strftime("%Y-%m-%d %H:%M", time.gmtime(b.time)), q.trail)
-        if not self.enabled("po3"):
-            log.info("PO3 disabled, %s not traded", direction)
+        self._reverse_trade("po3", "PO3", self.po3_exec, self.cfg.po3.max_spread, self.cfg.po3.trade.max_signal_age_sec,
+                            q.event, b, latest, self._po3_dist(q), {"phase": q.phase, "atr": q.atr})
+
+    def _atc_dist(self, c: ChannelPoint) -> tuple[float | None, float | None] | None:
+        ca = self.cfg.atr_channel
+        tp = ca.tp if ca.tp > 0 else None
+        if ca.sl_atr > 0:
+            if math.isnan(c.atr14) or c.atr14 <= 0:
+                return None
+            sl = ca.sl_atr * c.atr14
+            return (min(sl, ca.sl) if ca.sl > 0 else sl), tp
+        return (ca.sl if ca.sl > 0 else None), tp
+
+    def on_atc_event(self, b: Bar, c: ChannelPoint, latest: bool) -> None:
+        log.info("ATR Channel %s flip on bar %s%s", "B" if c.event == 1 else "S",
+                 time.strftime("%Y-%m-%d %H:%M", time.gmtime(b.time)), " (against EMA: close only)" if c.blocked else "")
+        ca = self.cfg.atr_channel
+        self._reverse_trade("atr_channel", "ATR Channel", self.atc_exec, ca.max_spread, ca.trade.max_signal_age_sec,
+                            c.event, b, latest, self._atc_dist(c), {"atr14": c.atr14, "ema": c.ema},
+                            open_new=not c.blocked, max_daily_loss=ca.max_daily_loss)
+
+    # ---- order flow ----
+
+    def _reverse_trade(self, source: str, label: str, ex: Executor, max_spread: float, max_age: int, event: int,
+                       b: Bar, latest: bool, dist: tuple[float | None, float | None] | None, meta: dict,
+                       open_new: bool = True, max_daily_loss: float = 0.0) -> None:
+        """One position per indicator: same-side signal keeps it, opposite signal closes it and opens the new side."""
+        direction = "BUY" if event == 1 else "SELL"
+        if not self.enabled(source):
+            log.info("%s disabled, %s not traded", label, direction)
             return
-        tick = self._fresh_tick(b, f"PO3 {direction}", self.cfg.po3.trade.max_signal_age_sec, latest)
+        tick = self._fresh_tick(b, f"{label} {direction}", max_age, latest)
         if tick is None:
             return
-        c3 = self.cfg.po3
-        if c3.max_spread > 0 and tick.ask - tick.bid > c3.max_spread:
-            log.info("PO3 %s skipped: spread %.3f > %s", direction, tick.ask - tick.bid, c3.max_spread)
+        if max_spread > 0 and tick.ask - tick.bid > max_spread:
+            log.info("%s %s skipped: spread %.3f > %s", label, direction, tick.ask - tick.bid, max_spread)
             return
         if not self._sync_positions(tick):
-            self.tg.error(f"PO3 {direction}: không đọc được lệnh đang mở từ MT5, bỏ qua tín hiệu")
+            self.tg.error(f"{label} {direction}: không đọc được lệnh đang mở từ MT5, bỏ qua tín hiệu")
             return
-        dist = self._po3_dist(q)
         if dist is None:
-            log.error("PO3 %s: ATR not ready, not traded", direction)
+            log.error("%s %s: ATR not ready, not traded", label, direction)
             return
-        to_close, do_open = reverse_plan(direction, [x for x in self.positions if x["source"] == "po3"])
+        mine = [x for x in self.positions if x["source"] == source]
+        to_close, do_open = reverse_plan(direction, mine)
         if not do_open:
-            log.info("PO3 %s: already holding %s, keep it", direction, direction)
+            log.info("%s %s: already holding %s, keep it", label, direction, direction)
             return
         for x in to_close:
-            if not self.po3_exec.close(x, "REVERSE"):
-                log.error("PO3: could not close %s %s, new %s not opened", x["direction"], x["ticket"], direction)
+            if not ex.close(x, "REVERSE"):
+                log.error("%s: could not close %s %s, new %s not opened", label, x["direction"], x["ticket"], direction)
                 return
-        sl_d, tp_d = dist
-        log.info("PO3 %s: mode=%s ATR14=%.3f -> SL dist %.3f, TP dist %s", direction, self.cfg.po3.sltp_mode, q.atr,
-                 sl_d, f"{tp_d:.3f}" if tp_d else "none")
-        res = self.po3_exec.open(direction, b.time, {"phase": q.phase, "atr": q.atr, "sl_dist": sl_d, "tp_dist": tp_d},
-                                 sl_dist=sl_d, tp_dist=tp_d, use_tp=tp_d is not None)
-        self._sync_positions(self.client.tick() or tick)
-        self.hub.publish({"type": "order", "ok": bool(res), "direction": direction, "source": "po3",
-                          **(res or {"reason": self.po3_exec.last_error})})
-        self._publish_history(force=True)
-
-    def on_trap_signal(self, b: Bar, p: IndicatorPoint, latest: bool) -> None:
-        log.info("bar %s O%.3f H%.3f L%.3f C%.3f basis=%.3f up=%.3f lo=%.3f rsi=%.2f bull=%s bear=%s",
-                 time.strftime("%Y-%m-%d %H:%M", time.gmtime(b.time)), b.open, b.high, b.low, b.close,
-                 p.basis, p.upper, p.lower, p.rsi, p.bull_signal, p.bear_signal)
-        if p.bull_signal and p.bear_signal:
-            log.warning("both BUY and SELL signals on %s, skipped", b.time)
-            return
-        direction = signal_direction(p)
-        if direction is None:
-            return
-        if not self.enabled("reversal_trap"):
-            log.info("Reversal Trap disabled, %s not traded", direction)
-            return
-        log.info("SIGNAL %s on bar %s (win_prob=%s rsi=%.1f)", direction,
-                 time.strftime("%Y-%m-%d %H:%M", time.gmtime(b.time)), p.win_prob, p.rsi)
-        if self.trend_block:
-            slope = p.basis - self.basis_hist[0]
-            log.info("signal %s skipped: counter-trend (basis moved %+.3f in %d bars, limit %.1f x ATR55)", direction,
-                     slope, self.cfg.risk.trend_filter_bars, self.cfg.risk.trend_filter_atr)
-            self.hub.publish({"type": "order", "ok": False, "direction": direction, "reason": "counter-trend"})
-            return
-        tick = self._fresh_tick(b, f"signal {direction}", self.cfg.trade.max_signal_age_sec, latest)
-        if tick is not None:
-            self.handle_signal(direction, b, p, tick)
-
-    def handle_signal(self, direction: str, b: Bar, p: IndicatorPoint, tick: Any) -> None:
-        if not self._sync_positions(tick):
-            self.tg.error(f"Reversal Trap {direction}: không đọc được lệnh đang mở từ MT5, bỏ qua tín hiệu")
-            return
-        mine = self._rt_positions()
-        day = int(tick.time) // 86400
-        day_pnl = self.exec.day_pnl(day * 86400, mine)
-        last_sl = [x for x in (self.sim.last_sl_bar if self.sim else None,
-                               self.db.last_sl_time(self.cfg.dry_run, "reversal_trap")) if x is not None]
-        last_sl_bar = self.book.bar_time(max(last_sl)) if last_sl else None
-        reason = self.risk.check(direction, b.time, tick.ask - tick.bid,
-                                 [x["direction"] for x in mine], day, day_pnl, last_sl_bar)
-        if reason:
-            log.info("signal %s skipped: %s", direction, reason)
-            self.hub.publish({"type": "order", "ok": False, "direction": direction, "reason": reason})
-            return
-        res = self.exec.open(direction, b.time, entry_snapshot(p))
-        if res:
-            self.risk.record_order(b.time)
+        if not open_new:
+            log.info("%s %s: filtered (against trend), opposite trade closed, nothing opened", label, direction)
             self._sync_positions(self.client.tick() or tick)
-            self.hub.publish({"type": "order", "ok": True, **res})
-        else:
-            self.hub.publish({"type": "order", "ok": False, "direction": direction, "reason": self.exec.last_error})
+            self._publish_history(force=True)
+            return
+        if max_daily_loss > 0:
+            day = int(tick.time) // 86400
+            pnl = ex.day_pnl(day * 86400, [x for x in self.positions if x["source"] == source])
+            if pnl <= -max_daily_loss:
+                log.info("%s %s skipped: daily loss %.2f <= -%s", label, direction, pnl, max_daily_loss)
+                self.tg.info(f"{label}: đã lỗ {pnl:.2f} USD hôm nay, ngừng mở lệnh mới tới hết ngày")
+                return
+        self._open(ex, source, direction, b, tick, dist, meta)
+
+    def _open(self, ex: Executor, source: str, direction: str, b: Bar, tick: Any,
+              dist: tuple[float | None, float | None], meta: dict) -> None:
+        sl_d, tp_d = dist
+        log.info("%s %s: SL dist %s, TP dist %s", source, direction, f"{sl_d:.3f}" if sl_d else "none",
+                 f"{tp_d:.3f}" if tp_d else "none")
+        res = ex.open(direction, b.time, {**meta, "sl_dist": sl_d, "tp_dist": tp_d},
+                      sl_dist=sl_d, tp_dist=tp_d, use_tp=tp_d is not None, use_sl=sl_d is not None)
+        self._sync_positions(self.client.tick() or tick)
+        self.hub.publish({"type": "order", "ok": bool(res), "direction": direction, "source": source,
+                          **(res or {"reason": ex.last_error})})
         self._publish_history(force=True)
 
     # ---- periodic ----
 
-    def _rt_positions(self) -> list[dict]:
-        return [x for x in self.positions if x["source"] == "reversal_trap"]
-
     def _sync_positions(self, tick: Any) -> bool:
         """Refresh positions; on an MT5 error keep the last known list and return False."""
-        rt, po3 = self.exec.sync(tick), self.po3_exec.sync(tick)
-        if rt is None or po3 is None:
+        parts = [ex.sync(tick) for ex in self.executors]
+        if any(p is None for p in parts):
             log.error("positions_get failed, keeping last known positions")
             return False
-        self.positions = rt + po3
+        self.positions = [x for p in parts for x in p]
         with self.hub.lock:
             self.hub.positions = self.positions
         return True
@@ -391,19 +419,14 @@ class Bot:
             return
         if not self.cfg.dry_run:
             self._sync_positions(tick)
-        day = int(tick.time) // 86400
-        day_pnl = self.exec.day_pnl(day * 86400, self._rt_positions())
-        was_halted = self.risk.is_halted(day)
-        halted = self.risk.update_daily(day, day_pnl)
-        if halted and not was_halted:
-            self.tg.info(f"Reversal Trap ngừng vào lệnh hết ngày: lỗ {day_pnl:.2f} USD "
-                         f"(giới hạn {self.cfg.risk.max_daily_loss})")
+        day_start = int(tick.time) // 86400 * 86400
+        day_pnl = sum(ex.day_pnl(day_start, [x for x in self.positions if x["source"] == ex.source])
+                      for ex in self.executors)
         acc = self.client.account()
         if self.tg.url:
             self._set_status(telegram_url=self.tg.url)
         self._set_status(
-            halted=halted, day_pnl=round(day_pnl, 2), server_time=int(tick.time),
-            spread=round(tick.ask - tick.bid, 5),
+            day_pnl=round(day_pnl, 2), server_time=int(tick.time), spread=round(tick.ask - tick.bid, 5),
             account={"login": acc.login, "balance": acc.balance, "equity": acc.equity, "currency": acc.currency,
                      "server": acc.server} if acc else None,
         )
@@ -428,3 +451,18 @@ class Bot:
                 self.hub.trades = trades
             self.hub.publish({"type": "history", "history": h, "trades": trades})
 
+
+def replay_data(cfg: Config, bars: list[Bar], point: float, digits: int) -> dict:
+    """Indicators and simulated trades over a long history, for the web bar replay. Pure computation, no MT5."""
+    m = Bot.__new__(Bot)
+    m.cfg = cfg
+    m._build(point, digits, keep=len(bars) + 10)
+    out: dict[str, Any] = {"candles": [b.to_dict() for b in bars], "tl": [], "po3": [], "atc": []}
+    for b in bars:
+        t, q, c = m._step(b)
+        out["tl"].append(t.to_dict())
+        out["po3"].append(q.to_dict())
+        out["atc"].append(c.to_dict())
+    for name, sim in (("tl", m.tl_sim), ("po3", m.po3_sim), ("atc", m.atc_sim)):
+        out[f"{name}_sim"] = sim.all(0) if sim else []
+    return out

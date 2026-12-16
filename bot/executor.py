@@ -33,13 +33,16 @@ class SlTp:
     tp: float
 
 
-def calc_sltp(direction: str, bid: float, ask: float, sl_dist: float, tp_dist: float | None, digits: int) -> SlTp:
-    """tp_dist None/0 -> no TP (tp = 0.0, as MT5 expects)."""
+def calc_sltp(direction: str, bid: float, ask: float, sl_dist: float | None, tp_dist: float | None,
+              digits: int) -> SlTp:
+    """sl_dist / tp_dist None or 0 -> no SL / no TP (0.0, as MT5 expects)."""
     if direction == "BUY":
         e = ask
-        return SlTp(round(e, digits), round(e - sl_dist, digits), round(e + tp_dist, digits) if tp_dist else 0.0)
+        return SlTp(round(e, digits), round(e - sl_dist, digits) if sl_dist else 0.0,
+                    round(e + tp_dist, digits) if tp_dist else 0.0)
     e = bid
-    return SlTp(round(e, digits), round(e + sl_dist, digits), round(e - tp_dist, digits) if tp_dist else 0.0)
+    return SlTp(round(e, digits), round(e + sl_dist, digits) if sl_dist else 0.0,
+                round(e - tp_dist, digits) if tp_dist else 0.0)
 
 
 def check_stops(direction: str, bid: float, ask: float, sl: float, tp: float,
@@ -52,6 +55,8 @@ def check_stops(direction: str, bid: float, ask: float, sl: float, tp: float,
         d_sl, d_tp = sl - ask, ask - tp
     if not tp:
         d_tp = float("inf")
+    if not sl:
+        d_sl = float("inf")
     eps = point / 2
     if d_sl <= 0 or d_tp <= 0:
         return f"SL/TP on wrong side of price (sl_dist={d_sl:.5f}, tp_dist={d_tp:.5f})"
@@ -82,7 +87,7 @@ def check_volume(volume: float, info: Any) -> str | None:
 
 class Executor:
     def __init__(self, cfg: Config, client: Any, storage: Storage, trade: TradeCfg | None = None,
-                 source: str = "reversal_trap", notifier: Telegram | None = None):
+                 source: str = "default", notifier: Telegram | None = None):
         self.cfg = cfg
         self.tg = notifier or NullNotifier()
         self.t = trade or cfg.trade
@@ -111,8 +116,8 @@ class Executor:
                        close_price, profit, self.digits)
 
     def open(self, direction: str, signal_time: int, indicator: dict, sl_dist: float | None = None,
-             tp_dist: float | None = None, use_tp: bool = True) -> dict | None:
-        """Distances default to the configured fixed ones; use_tp=False sends no TP."""
+             tp_dist: float | None = None, use_tp: bool = True, use_sl: bool = True) -> dict | None:
+        """Distances default to the configured fixed ones; use_tp / use_sl False sends no TP / no SL."""
         t = self.t
         if self.db.signal_traded(self.source, signal_time, self.dry):
             self._fail(f"[{self.source}] {direction}: signal {signal_time} already has an order, duplicate skipped")
@@ -126,7 +131,7 @@ class Executor:
         if lv:
             self._fail(f"{direction}: {lv}, order skipped")
             return None
-        sl_d = sl_dist if sl_dist is not None else t.sl_distance
+        sl_d = (sl_dist if sl_dist is not None else t.sl_distance) if use_sl else None
         tp_d = (tp_dist if tp_dist is not None else t.tp_distance) if use_tp else None
         s = calc_sltp(direction, tick.bid, tick.ask, sl_d, tp_d, info.digits)
         bad = check_stops(direction, tick.bid, tick.ask, s.sl, s.tp, info.trade_stops_level, info.point)
@@ -144,12 +149,12 @@ class Executor:
             return {"id": tid, "direction": direction, "entry": s.entry, "sl": s.sl, "tp": s.tp, "dry_run": True}
         acc = self.client.account() if hasattr(self.client, "account") else None
         if acc is not None and acc.trade_mode != ACCOUNT_TRADE_MODE_DEMO and not self.cfg.allow_real_account:
-            self._fail(f"[{self.source}] {direction}: account {acc.login} is not demo and allow_real_account=false, "
-                       f"order refused")
+            log.error("account %s is not demo", acc.login)
+            self._fail(f"[{self.source}] {direction}: account is not demo and allow_real_account=false, order refused")
             return None
         return self._send(direction, s, info, int(tick.time), common, sl_d, tp_d)
 
-    def _send(self, direction: str, s: SlTp, info: Any, tick_time: int, common: dict, sl_d: float,
+    def _send(self, direction: str, s: SlTp, info: Any, tick_time: int, common: dict, sl_d: float | None,
               tp_d: float | None) -> dict | None:
         t = self.t
         req = {
@@ -172,7 +177,7 @@ class Executor:
         return {"id": tid, "ticket": ticket, "direction": direction, "entry": price, "sl": sl, "tp": tp,
                 "dry_run": False}
 
-    def _align_to_fill(self, tid: int, ticket: int, direction: str, sl_d: float, tp_d: float | None, info: Any,
+    def _align_to_fill(self, tid: int, ticket: int, direction: str, sl_d: float | None, tp_d: float | None, info: Any,
                        current: tuple[float, float, float]) -> tuple[float, float, float]:
         """Move SL/TP so their distances are measured from the actual fill price, not the quote."""
         get = getattr(self.client, "position", None)
@@ -277,9 +282,9 @@ class Executor:
             px = tick.bid if buy else tick.ask
             hit = None
             if buy:
-                hit = "SL" if px <= tr["sl"] else "TP" if tr["tp"] and px >= tr["tp"] else None
+                hit = "SL" if tr["sl"] and px <= tr["sl"] else "TP" if tr["tp"] and px >= tr["tp"] else None
             else:
-                hit = "SL" if px >= tr["sl"] else "TP" if tr["tp"] and px <= tr["tp"] else None
+                hit = "SL" if tr["sl"] and px >= tr["sl"] else "TP" if tr["tp"] and px <= tr["tp"] else None
             profit = self._profit(buy, tr["volume"], tr["open_price"], px)
             if hit:
                 self.db.close_trade(tr["id"], int(tick.time), px, profit, hit)

@@ -1,11 +1,12 @@
 # Autotrade Bot (MT5 / Exness)
 
-Bot giao dịch XAUUSD M15 với 2 indicator độc lập, giá lấy trực tiếp từ MT5. Có web chart realtime với nút bật/tắt từng indicator.
+Bot giao dịch XAUUSD M15 với 3 indicator độc lập, giá lấy trực tiếp từ MT5. Có web chart realtime với nút bật/tắt từng indicator.
 
 | Indicator | Vào lệnh | SL / TP | Magic |
 |---|---|---|---|
-| Reversal Trap (RT) | Nhãn TRAP khi nến đóng; lọc xu hướng (basis 20 nến > 1×ATR55) và bỏ 20 nến sau SL | Cố định 15 / 10 giá | 260601 |
+| Trendlines with Breaks | B = phá đường xu hướng giảm (BUY), S = phá đường xu hướng tăng (SELL); `mode: reverse` đảo lệnh khi có tín hiệu ngược | 10 / 10 giá | 260604 |
 | PO3 (HTF Power of 3) | Đường trailing xanh = BUY, đỏ = SELL; đường ngược màu thì đóng lệnh cũ, mở lệnh mới | 3×ATR14 / 2×ATR14 | 260602 |
+| ATR Channel | B/S khi kênh ATR(100) đảo chiều, chỉ theo EMA800; tín hiệu ngược đóng lệnh | 3×ATR14 (tối đa 25) / không TP | 260603 |
 
 Sau khi khớp, bot dời SL/TP để khoảng cách tính từ giá khớp thật.
 
@@ -22,15 +23,14 @@ Sau khi khớp, bot dời SL/TP để khoảng cách tính từ giá khớp th�
 
 ## Chạy
 - Nhấp đúp `run.bat`. Chỉ chạy được 1 bot một lúc (khóa `data/bot.lock`).
-- Chart: `http://127.0.0.1:8000/?token=<WEB_TOKEN>`. Nút **Reversal Trap / PO3** ở góc trên: bật = hiển thị + vào lệnh,
+- Chart: `http://127.0.0.1:8000/?token=<WEB_TOKEN>`. Nút **Trendlines / PO3 / ATR Channel** ở góc trên: bật = hiển thị + vào lệnh,
   tắt = ẩn và không vào lệnh (lệnh đang mở vẫn tự chạy tới SL/TP). Trạng thái lưu ở `data/toggles.json`.
-- Log: `logs/bot.log` (xoay vòng theo ngày). Lệnh: `data/trades.db` (cột `source` = reversal_trap / po3).
+- Log: `logs/bot.log` (xoay vòng theo ngày). Lệnh: `data/trades.db` (cột `source` = trendlines / po3 / atr_channel).
 
 ## Kiểm tra
 ```
 .venv\Scripts\python -m pytest -q
 .venv\Scripts\python -m tools.test_order          # mở + đóng 1 lệnh 0.01 trên DEMO, magic riêng 260699
-.venv\Scripts\python -m tools.export_indicator    # xuất giá trị RT để so với chart
 ```
 
 ## Tài khoản thật
